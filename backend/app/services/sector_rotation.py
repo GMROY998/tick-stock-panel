@@ -91,6 +91,60 @@ def invalidate_cache() -> None:
     _cache_ts.clear()
 
 
+# 预计算快照: 每次算完把结果落到 data/sector_rotation/, 重启后首个请求直接读结果,
+# 不必再跑一遍聚合 (分钟数据一天 130 万行时尤其重要)。
+_SNAPSHOT_SUBDIR = "sector_rotation"
+_SNAPSHOT_MAX_AGE = 600.0
+
+
+def _snapshot_id(snapshot_key: tuple) -> str:
+    import hashlib
+    import json as _json
+
+    raw = _json.dumps(list(snapshot_key), ensure_ascii=False, default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _snapshot_path(data_dir: Path, snapshot_key: tuple) -> Path:
+    return Path(data_dir) / _SNAPSHOT_SUBDIR / f"{_snapshot_id(snapshot_key)}.json"
+
+
+def _read_snapshot(data_dir: Path, snapshot_key: tuple, target: str) -> dict | None:
+    import json as _json
+
+    try:
+        payload = _json.loads(_snapshot_path(data_dir, snapshot_key).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 -- 缺失/损坏都按无快照处理
+        return None
+    if not isinstance(payload, dict) or payload.get("date") != target:
+        return None
+    saved_at = float(payload.get("saved_at") or 0)
+    if saved_at and time.time() - saved_at > _SNAPSHOT_MAX_AGE:
+        return None
+    data = payload.get("data")
+    return data if isinstance(data, dict) else None
+
+
+def _write_snapshot(data_dir: Path, snapshot_key: tuple, payload: dict) -> None:
+    import json as _json
+    import os as _os
+
+    path = _snapshot_path(data_dir, snapshot_key)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
+            _json.dumps(
+                {"date": payload.get("date"), "saved_at": time.time(), "data": payload},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        _os.replace(tmp, path)
+    except Exception:  # noqa: BLE001 -- 快照只是加速, 失败不影响本次结果
+        logger.debug("板块轮动快照写入失败", exc_info=True)
+
+
 def _bare(col: str = "symbol") -> pl.Expr:
     return pl.col(col).cast(pl.String).str.strip_chars().str.split(".").list.first()
 
@@ -425,6 +479,14 @@ def _compute(repo, data_dir: Path, kind: str, flow_field: str | None, top: int, 
     if not target:
         return {"status": "no_data", "reason": "minute_missing", "kind": kind}
 
+    snapshot_key = (
+        kind, flow_field or "", top, bucket_minutes, tuple(series_names or ()),
+        exclude_sectors, auto_rows, sort_by,
+    )
+    cached_snapshot = _read_snapshot(data_dir, snapshot_key, target)
+    if cached_snapshot is not None:
+        return cached_snapshot
+
     map_df, member_count = _load_concept_map_df(repo, kind)
     if map_df.is_empty() or member_count == 0:
         return {"status": "no_data", "reason": "members_missing", "date": target, "kind": kind}
@@ -433,16 +495,17 @@ def _compute(repo, data_dir: Path, kind: str, flow_field: str | None, top: int, 
     if pcts is None:
         return {"status": "no_data", "reason": basis, "date": target, "kind": kind}
 
-    # 桶化 + 板块聚合: 先每股桶内均值 (成交额按桶合计), 再板块等权均值 (停牌/缺分钟不放大权重)
+    # 桶化 + 板块聚合。
+    # 关键: 先在 (symbol, bucket) 内聚合一次, 再与板块映射 join。否则 130 万行分钟K
+    # 会被成员映射(每股约 10 个概念)放大成千万行, group_by 在无 AVX2 的机器上要 100s+。
     member_df = map_df.rename({"_sym_up": "_bare", kind: "_member"})
     buckets = pcts.with_columns(pl.col("datetime").dt.truncate(f"{bucket_minutes}m").alias("_bucket"))
     stock_agg = [pl.col("_pct").mean().alias("_sym_pct")]
     if has_amount:
         stock_agg.append(pl.col("amount").sum().alias("_sym_amt"))
+    sym_bucket = buckets.group_by(["_bare", "_bucket"]).agg(stock_agg)
     by_sector = (
-        buckets.join(member_df, on="_bare", how="inner")
-        .group_by(["_bucket", "_member", "_bare"])
-        .agg(stock_agg)
+        sym_bucket.join(member_df, on="_bare", how="inner")
         .group_by(["_bucket", "_member"])
         .agg(
             pl.col("_sym_pct").mean().alias("_spct"),
@@ -642,7 +705,7 @@ def _compute(repo, data_dir: Path, kind: str, flow_field: str | None, top: int, 
         "matrix": [[_r4(m.get(name)) for m in pct_maps] for name in display_names],
     }
 
-    return {
+    payload = {
         "status": "ok",
         "date": target,
         "kind": kind,
@@ -660,3 +723,5 @@ def _compute(repo, data_dir: Path, kind: str, flow_field: str | None, top: int, 
         "series": series,
         "universe": universe,
     }
+    _write_snapshot(data_dir, snapshot_key, payload)
+    return payload
