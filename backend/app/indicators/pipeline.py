@@ -532,13 +532,30 @@ def compute_indicators(
     if "momentum_60d" in want:
         _p4mom.append((pl.col("close") / pl.col("close").shift(60).over("symbol") - 1).alias("momentum_60d"))
     if "change_pct" in want:
-        _p4mom.append((pl.col("close") / pl.col("close").shift(1).over("symbol") - 1).alias("change_pct"))
+        # 日涨跌幅必须用原始价: 前复权序列在除权日两侧基准不同(历史×旧因子, 当日×新因子),
+        # 用 adj 收盘跨日相除会把除权幅度算进当日涨跌 (10送1 显示成 +21%)。
+        if "raw_close" in df.columns:
+            _prev_raw = pl.col("raw_close").shift(1).over("symbol")
+            _p4mom.append(
+                pl.when(_prev_raw > 0)
+                .then(pl.col("raw_close") / _prev_raw - 1)
+                .otherwise(None)
+                .alias("change_pct")
+            )
+        else:
+            _p4mom.append((pl.col("close") / pl.col("close").shift(1).over("symbol") - 1).alias("change_pct"))
     if _p4mom:
         df = df.with_columns(_p4mom)
     if "change_amount" in want:
-        df = df.with_columns(
-            (pl.col("close") - pl.col("close").shift(1).over("symbol")).alias("change_amount"),
-        )
+        # 涨跌额同口径: 原始价差, 避免除权日出现虚假大涨
+        if "raw_close" in df.columns:
+            df = df.with_columns(
+                (pl.col("raw_close") - pl.col("raw_close").shift(1).over("symbol")).alias("change_amount"),
+            )
+        else:
+            df = df.with_columns(
+                (pl.col("close") - pl.col("close").shift(1).over("symbol")).alias("change_amount"),
+            )
     if "amplitude" in want:
         df = df.with_columns(
             pl.when(pl.col("close").shift(1).over("symbol") > 0)
@@ -2115,7 +2132,19 @@ def compute_enriched_today(
 
     # change_pct / change_amount / amplitude: 有则直接用, 无则计算
     if "change_pct" not in df.columns:
-        df = df.with_columns((pl.col("close") / pl.col("prev_close") - 1).alias("change_pct"))
+        # 涨跌幅必须用原始价算: 前复权序列在除权日两侧是不同基准(历史×旧因子,
+        # 当日×新因子), 用 adj 收盘价跨日相除会把除权涨幅算进当日涨跌
+        # (例: 10送1 的票会被显示成 +21%, 实际 +10%)。
+        if "raw_close" in df.columns:
+            _prev_raw = pl.col("raw_close").shift(1).over("symbol")
+            df = df.with_columns(
+                pl.when(_prev_raw > 0)
+                .then(pl.col("raw_close") / _prev_raw - 1)
+                .otherwise(None)
+                .alias("change_pct")
+            )
+        else:
+            df = df.with_columns((pl.col("close") / pl.col("prev_close") - 1).alias("change_pct"))
     if "change_amount" not in df.columns:
         df = df.with_columns((pl.col("close") - pl.col("prev_close")).alias("change_amount"))
     if "amplitude" not in df.columns:

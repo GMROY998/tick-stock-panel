@@ -643,6 +643,27 @@ def _align_adj_factor_frame(df: pl.DataFrame) -> pl.DataFrame:
     return df.select(["symbol", "trade_date", "ex_factor", *ADJ_DETAIL_COLS])
 
 
+# 单日除权事件上限: 真实交易日全市场通常 <50 只, 单日数百上千只必为上游异常批次
+# (2026-12-03 曾整市场 5401 只写入非 1 因子, 使历史复权价整体缩放, 全市场涨幅失真)。
+_MAX_FACTOR_EVENTS_PER_DAY = 300
+
+
+def _drop_suspect_factor_days(new_data: pl.DataFrame) -> pl.DataFrame:
+    if new_data.is_empty() or "trade_date" not in new_data.columns:
+        return new_data
+    counts = new_data.group_by("trade_date").agg(pl.len().alias("_n"))
+    bad = counts.filter(pl.col("_n") > _MAX_FACTOR_EVENTS_PER_DAY)
+    if bad.is_empty():
+        return new_data
+    bad_dates = [d for d in bad["trade_date"].to_list() if d is not None]
+    logger.error(
+        "复权因子同步疑似异常批次: 单日事件数 %s (上限 %d), 已丢弃日期 %s",
+        bad["_n"].to_list(), _MAX_FACTOR_EVENTS_PER_DAY,
+        [str(d) for d in sorted(bad_dates)],
+    )
+    return new_data.filter(~pl.col("trade_date").is_in(bad_dates))
+
+
 def _merge_adj_factor_store(out: Path, new_data: pl.DataFrame) -> tuple[int, list[str]]:
     """合并写入 adj_factor 的 all.parquet, 返回 (新增行数, 因子发生变化的 symbol 列表)。
 
@@ -656,6 +677,9 @@ def _merge_adj_factor_store(out: Path, new_data: pl.DataFrame) -> tuple[int, lis
     """
     out.parent.mkdir(parents=True, exist_ok=True)
     new_data = _align_adj_factor_frame(new_data)
+    new_data = _drop_suspect_factor_days(new_data)
+    if new_data.is_empty():
+        return 0, []
     if not out.exists():
         _atomic_write_parquet(new_data.sort(["symbol", "trade_date"]), out)
         return new_data.height, sorted(new_data["symbol"].unique().to_list())
